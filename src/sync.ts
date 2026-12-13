@@ -1,7 +1,7 @@
 // Loading comments and suggestions from Overleaf (and the cache), the status bar, and resetting everything.
 import * as vscode from 'vscode';
 import { Model, parseCache, serializeCache } from './model.ts';
-import type { Session } from './session.ts';
+import { sameProject, type Project, type Session } from './session.ts';
 import type { Threads } from './threads.ts';
 import type { SuggestionThreads } from './suggest.ts';
 import { CACHE_KEY, SetupError, cacheKey, setContext } from './common.ts';
@@ -46,15 +46,17 @@ export class Sync implements vscode.Disposable {
   /** Load comments. `quiet`: log problems instead of toasting (startup, focus). `useCache`: first paint from the cache. */
   async refresh({ quiet = false, useCache = true, fetch = true } = {}): Promise<void> {
     const { session, model, output } = this;
-    let id: string;
+    let project: Project;
     try {
-      id = (await session.needProject()).id;
+      project = await session.needProject();
     } catch (e) {
       session.markOverleaf(false);
       if (!quiet) void vscode.window.showErrorMessage(`Overleaf Comments: ${e instanceof Error ? e.message : e}`);
       return;
     }
     session.markOverleaf(true);
+    const { id } = project;
+    const ticket = model.nextTicket(); // taken before anything is awaited: if another project takes over, this fetch is stale
     if (useCache && model.isEmpty()) {
       const cached = parseCache(this.ctx.workspaceState.get(cacheKey(id)) ?? this.ctx.workspaceState.get(CACHE_KEY), id); // CACHE_KEY: written by 0.2.0
       if (cached) {
@@ -64,13 +66,13 @@ export class Sync implements vscode.Disposable {
       }
     }
     if (!fetch) return;
-    const ticket = model.nextTicket();
     try {
       const { comments, changes } = await (await session.getClient()).listReview(id, { status: 'all', surroundingChars: SURROUNDING }); // resolved too: the sidebar lists them
       if (!model.applyFetch(ticket, comments, changes)) return; // a newer fetch already landed
       this.syncedAt = Date.now();
       this.lastFetch = this.syncedAt;
       await this.ctx.workspaceState.update(cacheKey(id), serializeCache(id, comments, this.syncedAt, changes));
+      if (!sameProject(project, session.current)) return; // another project took over: it draws itself
       this.setStatus('synced');
       setContext('loadFailed', false);
       await this.renderAll();
@@ -80,6 +82,7 @@ export class Sync implements vscode.Disposable {
       // Back off after real failures (e.g. Overleaf 429): the focus refresh waits refreshMinutes before retrying.
       if (!(e instanceof SetupError)) this.lastFetch = Date.now();
       output.appendLine(String(e));
+      if (!sameProject(project, session.current)) return; // not about the project shown now
       if (!model.isEmpty()) this.setStatus('cached'); // stale: showing the last good fetch
       else if (e instanceof SetupError && e.needsCookie) this.setStatus('cookie');
       else {

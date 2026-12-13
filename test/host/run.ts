@@ -8,8 +8,8 @@ import { join, resolve } from 'node:path';
 const root = resolve(import.meta.dirname, '../..');
 // OLC_LIVE_WS = an already-pulled Overleaf project clone: runs the opt-in live suite (real Overleaf, see live.ts).
 const live = process.env.OLC_LIVE_WS;
-// OLC_SUITE=multi: a folder holding two Overleaf clones and a plain folder (see multi.ts).
-const multi = process.env.OLC_SUITE === 'multi';
+// run.ts multi: a folder holding two Overleaf clones and a plain folder (see multi.ts).
+const multi = process.argv[2] === 'multi';
 const ws = live ?? mkdtempSync(join(tmpdir(), 'olc-ws-'));
 if (multi) {
   for (const [dir, id, text] of [['paper-a', 'a', 'Alpha one.\n'], ['paper-b', 'b', 'Beta two.\n']]) {

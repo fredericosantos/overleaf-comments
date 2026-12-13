@@ -165,17 +165,26 @@ export function activate(ctx: vscode.ExtensionContext): ExtensionApi | undefined
   // A workspace with several Overleaf clones (a multi-root workspace, or a folder holding a clone per paper): the
   // comments shown are those of the project of the file being edited. One switch at a time, in order.
   let switching: Promise<void> = start().catch(e => output.appendLine(`start: ${e}`));
-  const switchTo = (p: Project) => (switching = switching.then(async () => {
-    if (sameProject(p, session.current)) return;
-    output.appendLine(`project: ${p.root.fsPath} (${p.id})`);
-    writes.stash();
-    sync.clearView();
-    session.use(p);
-    await start();
-  }).catch(e => output.appendLine(`switch project: ${e}`)));
+  let wanted: Project | undefined; // the last one asked for: when its turn comes, an older request is skipped
+  const switchTo = (p: Project) => {
+    wanted = p;
+    return (switching = switching.then(async () => {
+      if (p !== wanted || sameProject(p, session.current)) return;
+      output.appendLine(`project: ${p.root.fsPath} (${p.id})`);
+      writes.stash();
+      sync.clearView();
+      session.use(p);
+      await start();
+    }).catch(e => output.appendLine(`switch project: ${e}`)));
+  };
+  let asked = 0;
+  let followed = 0;
   const follow = async (uri: vscode.Uri) => {
+    const n = ++asked;
     const p = await session.projectOf(uri);
-    if (p && !sameProject(p, session.current)) await switchTo(p);
+    if (!p || n < followed) return; // not a project, or a file opened later was looked up faster
+    followed = n;
+    await switchTo(p); // even if it is in use now: a switch away from it may be waiting
   };
 
   if (ctx.extensionMode !== vscode.ExtensionMode.Test) return undefined;
