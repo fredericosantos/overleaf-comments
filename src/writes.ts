@@ -3,11 +3,13 @@
 import * as vscode from 'vscode';
 import { anchorAt, lfView } from './anchor.ts';
 import { INTENT_TTL_MS, type Model } from './model.ts';
-import type { Session } from './session.ts';
+import { sameProject, type Project, type Session } from './session.ts';
 import type { Sync } from './sync.ts';
 import type { Threads } from './threads.ts';
 import type { SuggestionThreads } from './suggest.ts';
 import { LOCAL, type Reviewing } from './reviewing.ts';
+import { afterSend } from './suggestions.ts';
+import { SuggestionPermissionError } from '@aloth/olcli';
 import { Cancelled, NOT_ON_OVERLEAF, RERENDER_SLACK_MS, SYNCING, UNSYNCED_KEY, projectPath, range, type Client, type NewCommentArgs, type Reply, type Written } from './common.ts';
 
 const optimistic = (text: string): vscode.Comment => ({ author: { name: 'You' }, body: new vscode.MarkdownString(text), mode: vscode.CommentMode.Preview, label: SYNCING });
@@ -16,6 +18,7 @@ export class Writes implements vscode.Disposable {
   /** New comments whose text is not in Overleaf's copy yet, shown in their thread as "Not synced" until it is. */
   private readonly unsynced = new Map<vscode.CommentThread, { uri: vscode.Uri; args: NewCommentArgs }>();
   private retrying = false;
+  private warnedPermission = false;
   private readonly pending = new Set<Promise<unknown>>();
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
@@ -49,6 +52,7 @@ export class Writes implements vscode.Disposable {
     const saved = this.ctx.workspaceState.get<{ uri: string; args: NewCommentArgs }[]>(UNSYNCED_KEY) ?? [];
     const kept: typeof saved = [];
     this.restoring = true;
+    this.unrestored = []; // all of them are in `saved`; putAway may add more while we wait below
     for (const { uri, args } of saved) {
       if (projectPath(vscode.Uri.parse(uri)) === undefined) {
         kept.push({ uri, args }); // another project's: back when that one is in use
@@ -71,7 +75,7 @@ export class Writes implements vscode.Disposable {
       }
     }
     this.restoring = false;
-    this.unrestored = kept;
+    this.unrestored.push(...kept);
     this.saveUnsynced();
   }
 
@@ -84,6 +88,14 @@ export class Writes implements vscode.Disposable {
       temp.dispose();
     }
     this.unsynced.clear();
+    this.saveUnsynced();
+  }
+
+  /** A not-synced comment whose project is no longer the one in use (the user switched while it was being sent): store
+   * it, as stash() does, so that it is only ever retried against its own project. */
+  private putAway(uri: vscode.Uri, temp: vscode.CommentThread, args: NewCommentArgs): void {
+    this.unrestored.push({ uri: uri.toString(), args });
+    temp.dispose();
     this.saveUnsynced();
   }
 
@@ -108,11 +120,13 @@ export class Writes implements vscode.Disposable {
     return next;
   }
 
-  /** Run a write against Overleaf, then re-fetch so the UI shows the server's state. Errors are shown here. */
-  private async write<T>(what: string, fn: (c: Client, projectId: string, root: vscode.Uri) => Promise<T>, hint = ''): Promise<Written<T>> {
+  /** Run a write against Overleaf, then re-fetch so the UI shows the server's state. Errors are shown here.
+   * `project`: the one in use when the user acted. The write may wait its turn (or for a Retry click) and must not
+   * follow a switch to another project of the workspace. */
+  private async write<T>(what: string, project: Project | undefined, fn: (c: Client, projectId: string) => Promise<T>, hint = ''): Promise<Written<T>> {
     try {
-      const { id, root } = await this.session.needProject();
-      const value = await fn(await this.session.getClient(), id, root);
+      const { id } = project ?? (await this.session.needProject());
+      const value = await fn(await this.session.getClient(), id);
       // Straight to the server's state: rendering the (stale) cache first would undo our optimistic UI.
       await this.sync.refresh({ useCache: false });
       return { ok: true, value };
@@ -168,33 +182,33 @@ export class Writes implements vscode.Disposable {
     return this.addNew(doc, r.thread, { filePath, content: text, ...anchor });
   }
 
-  private async sendReply(threadId: string, text: string): Promise<void> {
+  private async sendReply(threadId: string, text: string, project = this.session.current): Promise<void> {
     const { threads } = this;
     const opt = optimistic(text); // shown at once; renders keep it until the server's list has the same text
     const entry = { opt, text };
     threads.pendingReplies.set(threadId, [...(threads.pendingReplies.get(threadId) ?? []), entry]);
     const shown = threads.byId(threadId)?.thread;
     if (shown) shown.comments = [...shown.comments, opt];
-    const res = await this.enqueue(threadId, () => this.write('Reply', (c, id) => c.postCommentMessage(id, threadId, text)));
+    const res = await this.enqueue(threadId, () => this.write('Reply', project, (c, id) => c.postCommentMessage(id, threadId, text)));
     const left = (threads.pendingReplies.get(threadId) ?? []).filter(p => p !== entry);
     if (left.length) threads.pendingReplies.set(threadId, left); else threads.pendingReplies.delete(threadId);
     const t = threads.byId(threadId)?.thread ?? shown;
     if (!res.ok) {
       if (t) t.comments = t.comments.filter(c => c !== opt);
-      if (!res.cancelled) this.offerFailed(text, () => this.sendReply(threadId, text));
+      if (!res.cancelled) this.offerFailed(text, () => this.sendReply(threadId, text, project));
     } else if (t?.comments.includes(opt)) {
       // The server's list did not include it yet: keep the text, drop the "Syncing…" label.
       t.comments = t.comments.map(c => (c === opt ? { ...c, label: undefined } : c));
     }
   }
 
-  private async sendNew(uri: vscode.Uri, at: vscode.Range, args: NewCommentArgs): Promise<void> {
+  private async sendNew(uri: vscode.Uri, at: vscode.Range, args: NewCommentArgs, project: Project | undefined): Promise<void> {
     const doc = await vscode.workspace.openTextDocument(uri);
-    return this.addNew(doc, this.threads.controller.createCommentThread(uri, at, []), args);
+    return this.addNew(doc, this.threads.controller.createCommentThread(uri, at, []), args, project);
   }
 
   /** `temp` shows the typed text until the real thread exists, so nothing disappears and reappears. */
-  private async addNew(doc: vscode.TextDocument, temp: vscode.CommentThread, args: NewCommentArgs): Promise<void> {
+  private async addNew(doc: vscode.TextDocument, temp: vscode.CommentThread, args: NewCommentArgs, project = this.session.current): Promise<void> {
     const at = temp.range;
     temp.comments = [optimistic(args.content)];
     temp.canReply = false;
@@ -202,7 +216,7 @@ export class Writes implements vscode.Disposable {
     temp.label = 'Adding comment…';
     temp.collapsibleState = vscode.CommentThreadCollapsibleState.Expanded;
     let notOnOverleaf = false;
-    const res = await this.write('Add comment', async (c, id) => {
+    const res = await this.write('Add comment', project, async (c, id) => {
       try {
         return await c.addComment(id, args);
       } catch (e) {
@@ -213,11 +227,12 @@ export class Writes implements vscode.Disposable {
     });
     if (!res.ok) {
       if (notOnOverleaf) {
-        this.markUnsynced(doc, temp, args);
+        if (!project || sameProject(project, this.session.current)) this.markUnsynced(doc, temp, args);
+        else this.putAway(doc.uri, temp, args);
         return;
       }
       temp.dispose();
-      if (!res.cancelled) this.offerFailed(args.content, () => this.sendNew(doc.uri, at, args));
+      if (!res.cancelled) this.offerFailed(args.content, () => this.sendNew(doc.uri, at, args, project));
       return;
     }
     const real = this.threads.byId(res.value.threadId);
@@ -254,10 +269,11 @@ export class Writes implements vscode.Disposable {
   retrySync(temp: vscode.CommentThread): Promise<void> {
     const item = this.unsynced.get(temp);
     if (!item) return Promise.resolve();
+    const project = this.session.current; // what is shown as not synced belongs to the project in use
     this.unsynced.delete(temp);
     this.threads.removeUnsynced(temp);
     this.saveUnsynced();
-    return this.track(Promise.resolve(vscode.workspace.openTextDocument(item.uri)).then(doc => this.addNew(doc, temp, item.args)));
+    return this.track(Promise.resolve(vscode.workspace.openTextDocument(item.uri)).then(doc => this.addNew(doc, temp, item.args, project)));
   }
 
   /** "Discard": the user gives up on the comment. */
@@ -293,10 +309,21 @@ export class Writes implements vscode.Disposable {
       const client = await this.session.getClient();
       for (const f of files) {
         const results = await client.suggestChanges(id, f.path, f.edits);
-        results.forEach((r, i) => { if (r === 'done') { this.reviewing.drop(f.items[i]); sent++; } });
+        results.forEach((r, i) => {
+          const next = afterSend(r);
+          if (next === 'keep') return;
+          this.reviewing.drop(f.items[i]);
+          sent++;
+          if (next === 'warn') void vscode.window.showWarningMessage(`Overleaf Comments: your edit in ${f.path} reached Overleaf, but Overleaf did not mark it as a suggestion. It stays there as a normal edit.`);
+        });
       }
     } catch (e) {
       this.output.appendLine(`send local suggestions: ${e}`);
+      // Review-only or read-only access: say it once per session; the suggestions stay until it is fixed.
+      if (e instanceof SuggestionPermissionError && !this.warnedPermission) {
+        this.warnedPermission = true;
+        void vscode.window.showWarningMessage(`Overleaf Comments: your local suggestions cannot be sent: ${e.message}`);
+      }
     }
     if (sent) await this.sync.refresh({ quiet: true, useCache: false });
   }
@@ -306,12 +333,13 @@ export class Writes implements vscode.Disposable {
   async setResolved(threadId: string, resolved: boolean): Promise<void> {
     const { model, threads } = this;
     if (!model.view(Date.now()).some(c => c.threadId === threadId && c.resolved !== resolved)) return;
+    const project = this.session.current;
     model.setIntent(threadId, resolved, Date.now());
     // When the intent expires the UI falls back to what the server last said, which may be stale: refetch so it is not.
     const timer = setTimeout(() => { this.timers.delete(timer); void this.sync.refresh({ quiet: true, useCache: false }); }, INTENT_TTL_MS + RERENDER_SLACK_MS);
     this.timers.add(timer);
     await threads.render();
-    const res = await this.enqueue(threadId, () => this.write(resolved ? 'Resolve' : 'Reopen', (c, id) => (resolved ? c.resolveComment(id, threadId) : c.reopenComment(id, threadId))));
+    const res = await this.enqueue(threadId, () => this.write(resolved ? 'Resolve' : 'Reopen', project, (c, id) => (resolved ? c.resolveComment(id, threadId) : c.reopenComment(id, threadId))));
     if (!res.ok) {
       model.clearIntent(threadId, resolved);
       await threads.render();
@@ -335,6 +363,7 @@ export class Writes implements vscode.Disposable {
     }
     const e = this.suggestions.byId(id);
     if (!e) return;
+    const project = this.session.current;
     const doc = await vscode.workspace.openTextDocument(e.thread.uri);
     const v = lfView(doc.getText());
     if (!e.found || v.lf.slice(v.fromDoc(e.start), v.fromDoc(e.end)) !== e.s.inserted) {
@@ -353,15 +382,15 @@ export class Writes implements vscode.Disposable {
       void vscode.window.showErrorMessage('Overleaf Comments: could not change the file to reject the suggestion.');
       return;
     }
-    if (await this.clearSuggestion(ids, docId, 'Clear the rejected suggestion on Overleaf', ' The file was already changed; undo it, or push it and accept the suggestion on Overleaf.')) {
+    if (await this.clearSuggestion(ids, docId, 'Clear the rejected suggestion on Overleaf', project, ' The file was already changed; undo it, or push it and accept the suggestion on Overleaf.')) {
       vscode.window.setStatusBarMessage('$(check) Suggestion rejected in your file. Save and push to update Overleaf.', 8000);
     }
   }
 
-  private async clearSuggestion(ids: string[], docId: string, what: string, hint = ''): Promise<boolean> {
+  private async clearSuggestion(ids: string[], docId: string, what: string, project = this.session.current, hint = ''): Promise<boolean> {
     this.model.setHandled(ids, true);
     await this.suggestions.render();
-    const res = await this.enqueue(ids[0], () => this.write(what, (c, pid) => c.acceptTrackedChangesInDoc(pid, docId, ids), hint));
+    const res = await this.enqueue(ids[0], () => this.write(what, project, (c, pid) => c.acceptTrackedChangesInDoc(pid, docId, ids), hint));
     if (!res.ok) {
       this.model.setHandled(ids, false);
       await this.suggestions.render();

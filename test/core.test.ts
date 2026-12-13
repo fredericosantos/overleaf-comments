@@ -352,7 +352,7 @@ import { buildSnapshot, snapshotPath, writeSnapshot } from '../src/snapshot.ts';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 test('buildSnapshot: comments and suggestions by file and line, authors and dates readable, paths without the leading slash', () => {
   const c = (threadId: string, path: string, line: number, resolved = false) => ({
@@ -370,8 +370,8 @@ test('buildSnapshot: comments and suggestions by file and line, authors and date
 });
 
 test('snapshotPath: only inside the project folder', () => {
-  assert.equal(snapshotPath('/p', '.overleaf-comments.json'), '/p/.overleaf-comments.json');
-  assert.equal(snapshotPath('/p', 'out/c.json'), '/p/out/c.json');
+  assert.equal(snapshotPath('/p', '.overleaf-comments.json'), resolve('/p/.overleaf-comments.json'));
+  assert.equal(snapshotPath('/p', 'out/c.json'), resolve('/p/out/c.json'));
   assert.equal(snapshotPath('/p', '../c.json'), undefined);
   assert.equal(snapshotPath('/p', '/tmp/c.json'), undefined);
   assert.equal(snapshotPath('/p', '  '), undefined);
@@ -387,4 +387,11 @@ test('writeSnapshot: whole file, excluded from git once, so git status stays cle
   const exclude = readFileSync(join(root, '.git/info/exclude'), 'utf8');
   assert.equal(exclude.split('\n').filter(l => l === '/.overleaf-comments.json*').length, 1);
   assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' }), '');
+});
+
+import { afterSend } from '../src/suggestions.ts';
+
+test('afterSend: only "not pushed yet" and "not found" keep a local suggestion; not-tracked warns', () => {
+  assert.deepEqual((['done', 'already-tracked', 'unchanged', 'invalid', 'not-pushed', 'not-found', 'not-tracked'] as const).map(afterSend),
+    ['drop', 'drop', 'drop', 'drop', 'keep', 'keep', 'warn']);
 });
